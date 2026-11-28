@@ -4,12 +4,16 @@
 //
 // Method: decode (inflate + unfilter), colour-type reduction (palette / grey /
 // tRNS key), per-row filter choice screened by zlib (fixed 0, minsum, pairs and
-// brute-force per-row trials weighed by zlib level 4 with a 32 KiB dictionary),
-// then a custom optimal-parse deflate (longest match at every position with a
-// smallest-distance frontier, shortest-path parse against iterative Huffman
-// costs, dynamic Huffman blocks, adaptive block splitting). 3 parse iterations,
-// 1024-chain match search, 16 KiB split units: the fastest configuration that
-// keeps the gains, inside the 60 s wall for the 8-image set on 1 CPU.
+// brute-force per-row trials weighed by zlib level 4 with a 32 KiB dictionary;
+// the winning form/mode is picked by zlib level 9, whose parse is close enough
+// to the optimal-parse deflate that it fixes level-6 mispicks -- e.g. a flat
+// image where level 6 picks per-row brute but filter 0 is 1.4 KB better under
+// the real deflate), then a custom optimal-parse deflate (longest match at
+// every position with a smallest-distance frontier, shortest-path parse against
+// iterative Huffman costs, dynamic Huffman blocks, adaptive block splitting).
+// 3 parse iterations, 1024-chain match search, 16 KiB split units: the fastest
+// configuration that keeps the gains, inside the 60 s wall for the 8-image set
+// on 1 CPU.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { deflateSync, inflateSync } from 'node:zlib';
@@ -287,7 +291,7 @@ function filteredBrute(samples, width, height, bpp) {
     for (let t = 0; t < 5; t++) {
       trial[t][0] = t;
       filterRow(t, cur, prev, bpp, trial[t].subarray(1));
-      const c = deflateSync(trial[t], before.length === 0 ? { level: 4, memLevel: 9 } : { level: 4, memLevel: 9, dictionary: before }).length;
+      const c = deflateSync(trial[t], before.length === 0 ? { level: +(process.env.PSQ_BRUTE_LEVEL ?? 4), memLevel: 9 } : { level: +(process.env.PSQ_BRUTE_LEVEL ?? 4), memLevel: 9, dictionary: before }).length;
       if (c < best) { best = c; type = t; }
     }
     raw.set(trial[type], at);
@@ -853,7 +857,7 @@ function compressImage(rgba, width, height) {
     const modes = form.colourType === 3 ? [0, 'pairs', 'brute'] : [0, 'minsum', 'pairs', 'brute'];
     for (const mode of modes) {
       const raw = filtered(form.samples, width, height, form.bpp, mode);
-      const bytes = deflateSync(raw, { level: 6, memLevel: 8 }).length + chunkBytes(form);
+      const bytes = deflateSync(raw, { level: 9, memLevel: 9 }).length + chunkBytes(form);
       if (best === null || bytes < best.bytes) best = { form, mode, raw, bytes };
     }
   }
