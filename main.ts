@@ -754,6 +754,19 @@ function deflateZ(data) {
     lf[256] = 1;
     let toks = null;
     for (let it = 0; it < 2; it++) {
+      if (it === 0) {
+        // First-iteration literal costs from RAW byte frequencies: common
+        // bytes (e.g. 0 in filtered photo data) get cheap literal codes, so
+        // the DP only uses matches where they clearly win. This escapes the
+        // match-heavy fixed point the greedy frequencies lead to (measured:
+        // -8.2 KB on i006, -3.3 KB on i003; small losses on flat/grey forms,
+        // net strongly positive). Length/dist frequencies stay greedy's.
+        const lfR = new Int32Array(288);
+        for (let p = s; p < e; p++) lfR[data[p]]++;
+        for (let k = 257; k < 288; k++) lfR[k] = lf[k];
+        lfR[256] = 1;
+        lf = lfR;
+      }
       const llLens = huffLengths(lf, 15);
       const distLens = huffLengths(df, 15);
       const litCost = new Int32Array(256);

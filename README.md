@@ -11,7 +11,7 @@ Lossless PNG re-encoder for the [png-squeeze-01-run-20261127](https://make.fun/b
 - **Decode** — parses PNG chunks (verifying CRCs), inflates the IDAT stream with Node's zlib, and un-filters rows back to exact RGBA, including the colour of fully transparent pixels.
 - **Colour-type reduction** — per image it picks the cheapest exact form: a palette (≤256 colours, ordered by frequency or by luminance) with a short tRNS, grey (type 0) when R=G=B, grey+alpha (type 4), RGB (type 2), or RGBA (type 6); a single transparent colour is keyed with tRNS instead of keeping an alpha channel.
 - **Filter choice** — for each candidate form it tries fixed None, fixed Paeth, and a per-row fewest-distinct-pairs choice, screening each with zlib at level 6 and keeping the smallest.
-- **Deflate** — a from-scratch optimal-parse compressor ("zopfli-lite"): it finds the longest match at every position with a smallest-distance frontier (for each match length, the closest distance that achieves it), then runs a shortest-path parse against iterative Huffman costs, emitting dynamic Huffman blocks (fixed Huffman when that is smaller). Block boundaries are chosen by an adaptive split: the greedy token stream is grouped into ~32 KiB units and the boundaries minimising estimated total bits (data bits from merged frequencies plus a per-block header estimate) are selected. The parse tries only the critical lengths (frontier lengths and length-symbol bases, both run endpoints) — the cost is piecewise-constant in length, so this keeps the parse near-optimal at a fraction of the time. No clock, no randomness, no environment input — the same input always produces the same bytes.
+- **Deflate** — a from-scratch optimal-parse compressor ("zopfli-lite"): it finds the longest match at every position with a smallest-distance frontier (for each match length, the closest distance that achieves it), then runs a shortest-path parse against iterative Huffman costs, emitting dynamic Huffman blocks (fixed Huffman when that is smaller). Block boundaries are chosen by an adaptive split: the greedy token stream is grouped into ~32 KiB units and the boundaries minimising estimated total bits (data bits from merged frequencies plus a per-block header estimate) are selected. The parse tries only the critical lengths (frontier lengths and length-symbol bases, both run endpoints) — the cost is piecewise-constant in length, so this keeps the parse near-optimal at a fraction of the time. The first iteration's literal costs come from the raw byte frequencies of the block, not the greedy parse's — the greedy parse hides common bytes inside matches, which traps the DP in a match-heavy local optimum; raw-frequency costs let the DP use cheap literals for short runs and reserve matches for long ones (measured −8.2 KB on i006, −3.3 KB on i003). No clock, no randomness, no environment input — the same input always produces the same bytes.
 
 ## Run it
 
@@ -31,16 +31,16 @@ Requires Node 22 (TypeScript types are stripped natively; the file uses erasable
 
 | instance | theme | bytes | scale bytes | points |
 |----------|-------|------:|------------:|-------:|
-| i001 | flat | 11,063 | 13,547 | 789 |
-| i002 | rich | 46,668 | 55,063 | 768 |
-| i003 | alpha | 96,253 | 107,892 | 739 |
-| i004 | grey | 100,555 | 110,521 | 727 |
-| i005 | flat | 14,682 | 18,669 | 809 |
-| i006 | rich | 166,498 | 185,295 | 734 |
-| i007 | alpha | 55,360 | 64,285 | 759 |
-| i008 | grey | 22,346 | 26,807 | 778 |
+| i001 | flat | 11,254 | 13,547 | 779 |
+| i002 | rich | 46,759 | 55,063 | 767 |
+| i003 | alpha | 92,934 | 107,892 | 759 |
+| i004 | grey | 101,257 | 110,521 | 723 |
+| i005 | flat | 14,744 | 18,669 | 807 |
+| i006 | rich | 158,301 | 185,295 | 764 |
+| i007 | alpha | 55,728 | 64,285 | 755 |
+| i008 | grey | 22,430 | 26,807 | 776 |
 
-Practice score **762,837** (house baseline fixed-paeth: 420,399), all 8 instances exact, byte-identical across repeated runs, ~38 s on a single CPU. A fresh set drawn from the kit generator with a different seed scores 777,788, so the techniques generalise rather than overfitting the practice set.
+Practice score **766,230** (house baseline fixed-paeth: 420,399), all 8 instances exact, byte-identical across repeated runs, ~38 s on a single CPU. A fresh set drawn from the kit generator with a different seed scores 777,686, so the techniques generalise rather than overfitting the practice set.
 
 ---
 
