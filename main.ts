@@ -3,9 +3,13 @@
 // to /output/<id>/image.png. Pure Node stdlib, deterministic, no clock/env.
 //
 // Method: decode (inflate + unfilter), colour-type reduction (palette / grey /
-// tRNS key), per-row filter choice screened by zlib, then a custom optimal-parse
-// deflate (longest match at every position with a smallest-distance frontier,
-// shortest-path parse against iterative Huffman costs, dynamic Huffman blocks).
+// tRNS key), per-row filter choice screened by zlib (fixed 0, minsum, pairs and
+// brute-force per-row trials weighed by zlib level 4 with a 32 KiB dictionary),
+// then a custom optimal-parse deflate (longest match at every position with a
+// smallest-distance frontier, shortest-path parse against iterative Huffman
+// costs, dynamic Huffman blocks, adaptive block splitting). 3 parse iterations,
+// 1024-chain match search, 16 KiB split units: the fastest configuration that
+// keeps the gains, inside the 60 s wall for the 8-image set on 1 CPU.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { deflateSync, inflateSync } from 'node:zlib';
@@ -268,8 +272,31 @@ function pairsOf(row, seen, stamp) {
   }
   return n;
 }
-// mode: 0..4 fixed, 'minsum', 'pairs'
+// Brute-force per-row filter choice: each row's 5 trials weighed by zlib level 4
+// with the previous 32 KiB of chosen filtered data as dictionary (kit's screen).
+function filteredBrute(samples, width, height, bpp) {
+  const stride = width * bpp;
+  const raw = new Uint8Array(height * (stride + 1));
+  const trial = Array.from({ length: 5 }, () => new Uint8Array(stride + 1));
+  for (let y = 0; y < height; y++) {
+    const cur = samples.subarray(y * stride, (y + 1) * stride);
+    const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
+    const at = y * (stride + 1);
+    const before = raw.subarray(Math.max(0, at - 32768), at);
+    let type = 0, best = Infinity;
+    for (let t = 0; t < 5; t++) {
+      trial[t][0] = t;
+      filterRow(t, cur, prev, bpp, trial[t].subarray(1));
+      const c = deflateSync(trial[t], before.length === 0 ? { level: 4, memLevel: 9 } : { level: 4, memLevel: 9, dictionary: before }).length;
+      if (c < best) { best = c; type = t; }
+    }
+    raw.set(trial[type], at);
+  }
+  return raw;
+}
+// mode: 0 fixed, 'minsum', 'pairs', 'brute'
 function filtered(samples, width, height, bpp, mode) {
+  if (mode === 'brute') return filteredBrute(samples, width, height, bpp);
   const stride = width * bpp;
   const raw = new Uint8Array(height * (stride + 1));
   const trial = Array.from({ length: 5 }, () => new Uint8Array(stride));
@@ -666,7 +693,7 @@ function emitBlock(w, toks, llLens, distLens, isLast) {
 // Adaptive block splitting: group greedy tokens into ~32 KiB units, then choose
 // block boundaries minimising estimated total bits (data bits from merged
 // frequencies + a per-block header estimate), like zopfli's block splitting.
-function splitBlocks(g, unitBytes = 32768) {
+function splitBlocks(g, unitBytes = 16384) {
   // units: [ts, te) token ranges
   const units = [];
   let us = 0;
@@ -714,7 +741,7 @@ function splitBlocks(g, unitBytes = 32768) {
     bits += 160 + 8 * distinct; // header estimate
     return bits;
   }
-  const MAXSPAN = 16; // at most 16 units (~512 KiB) per block
+  const MAXSPAN = 32;
   const dp = new Float64Array(U + 1).fill(Infinity);
   const ch = new Int32Array(U + 1);
   dp[0] = 0;
@@ -736,6 +763,7 @@ function splitBlocks(g, unitBytes = 32768) {
 
 function deflateZ(data) {
   const maxChain = 1024;
+  const ITERS = 3;
   const n = data.length;
   const fm = findMatches(data, maxChain);
   const g = greedyTokens(data, fm);
@@ -753,7 +781,7 @@ function deflateZ(data) {
     }
     lf[256] = 1;
     let toks = null;
-    for (let it = 0; it < 2; it++) {
+    for (let it = 0; it < ITERS; it++) {
       if (it === 0) {
         // First-iteration literal costs from RAW byte frequencies: common
         // bytes (e.g. 0 in filtered photo data) get cheap literal codes, so
@@ -822,7 +850,7 @@ function compressImage(rgba, width, height) {
   const chunkBytes = (f) => (f.plte === null ? 0 : 12 + f.plte.length) + (f.trns === null ? 0 : 12 + f.trns.length);
   let best = null;
   for (const form of forms) {
-    const modes = form.colourType === 3 ? [0, 'pairs'] : [0, 'pairs', 4];
+    const modes = form.colourType === 3 ? [0, 'pairs', 'brute'] : [0, 'minsum', 'pairs', 'brute'];
     for (const mode of modes) {
       const raw = filtered(form.samples, width, height, form.bpp, mode);
       const bytes = deflateSync(raw, { level: 6, memLevel: 8 }).length + chunkBytes(form);
