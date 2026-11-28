@@ -442,7 +442,10 @@ function findMatches(d, maxChain = 96) {
       while (cand !== -1 && chain-- > 0) {
         const dist = pos - cand;
         if (dist > 32768) break;
-        if (best > 0 && d[cand + best] !== d[pos + best]) { cand = prev[cand]; continue; }
+        if (best > 0) {
+          if (d[cand + best] !== d[pos + best] || d[cand + (best >> 1)] !== d[pos + (best >> 1)]) { cand = prev[cand]; continue; }
+          if (best >= 64 && best + 16 < maxLen && d[cand + best + 16] !== d[pos + best + 16]) { cand = prev[cand]; continue; }
+        }
         if (d[cand] === d[pos] && d[cand + 1] === d[pos + 1] && d[cand + 2] === d[pos + 2]) {
           let l = 3;
           const end = pos + maxLen;
@@ -452,7 +455,6 @@ function findMatches(d, maxChain = 96) {
             else { fLen[base + FMAX - 1] = l; fDist[base + FMAX - 1] = dist; }
             best = l;
             if (l >= maxLen) break;
-            if (l >= 64) chain = Math.min(chain, 8);
           }
         }
         cand = prev[cand];
@@ -506,12 +508,27 @@ function optimalParse(d, s, e, fm, litCost, lenCost, distCost) {
       const maxL = Math.min(longest, n - i);
       if (maxL >= 3) {
         let seg = 0;
-        for (let l = 3; l <= maxL; l++) {
+        let k = 0, j = 1;
+        let prevEnd = 2;
+        const emit = (l) => {
+          if (l < 3 || l > maxL || l <= prevEnd) return;
           while (seg + 1 < fc && fm.fLen[fb + seg] < l) seg++;
           const D = fm.fDist[fb + seg];
           const c = base + lenCost[l] + distCost[D];
           if (c < dp[i + l]) { dp[i + l] = c; chLen[i + l] = l; chDist[i + l] = D; }
+          prevEnd = l;
+        };
+        emit(3);
+        while (k < fc - 1 || j < 29) {
+          const cf = k < fc - 1 ? fm.fLen[fb + k] + 1 : 1e9;
+          const cb = j < 29 ? LEN_BASE[j] : 1e9;
+          const c = Math.min(cf, cb);
+          if (c > maxL) break;
+          emit(c - 1); emit(c);
+          if (cf <= cb) k++;
+          if (cb <= cf) j++;
         }
+        emit(maxL);
       }
     }
   }
@@ -646,18 +663,83 @@ function emitBlock(w, toks, llLens, distLens, isLast) {
   w.writeCode(llCodes[256], llLens[256]);
 }
 
+// Adaptive block splitting: group greedy tokens into ~32 KiB units, then choose
+// block boundaries minimising estimated total bits (data bits from merged
+// frequencies + a per-block header estimate), like zopfli's block splitting.
+function splitBlocks(g, unitBytes = 32768) {
+  // units: [ts, te) token ranges
+  const units = [];
+  let us = 0;
+  for (let t = 0; t < g.ntok; t++) {
+    if (g.starts[t + 1] - g.starts[us] >= unitBytes && t > us) { units.push([us, t]); us = t; }
+  }
+  units.push([us, g.ntok]);
+  const U = units.length;
+  // per-unit frequencies
+  const uLf = new Int32Array(U * 288);
+  const uDf = new Int32Array(U * 30);
+  for (let u = 0; u < U; u++) {
+    const [ts, te] = units[u];
+    for (let t = ts; t < te; t++) {
+      if (g.isM[t]) { uLf[u * 288 + 257 + lenIdx(g.val[t])]++; uDf[u * 30 + DIST_SYM[g.dst[t]]]++; }
+      else uLf[u * 288 + g.val[t]]++;
+    }
+  }
+  // prefix sums
+  const pLf = new Int32Array((U + 1) * 288);
+  const pDf = new Int32Array((U + 1) * 30);
+  for (let u = 0; u < U; u++) {
+    for (let k = 0; k < 288; k++) pLf[(u + 1) * 288 + k] = pLf[u * 288 + k] + uLf[u * 288 + k];
+    for (let k = 0; k < 30; k++) pDf[(u + 1) * 30 + k] = pDf[u * 30 + k] + uDf[u * 30 + k];
+  }
+  const tmpLf = new Int32Array(288);
+  const tmpDf = new Int32Array(30);
+  function blockCost(a, b) {
+    let distinct = 0, bits = 0;
+    for (let k = 0; k < 288; k++) {
+      const f = pLf[b * 288 + k] - pLf[a * 288 + k];
+      tmpLf[k] = f;
+      if (f > 0) distinct++;
+    }
+    for (let k = 0; k < 30; k++) {
+      const f = pDf[b * 30 + k] - pDf[a * 30 + k];
+      tmpDf[k] = f;
+      if (f > 0) distinct++;
+    }
+    if (tmpLf[256] === 0) tmpLf[256] = 1;
+    const ll = huffLengths(tmpLf, 15);
+    const dl = huffLengths(tmpDf, 15);
+    for (let k = 0; k < 288; k++) bits += tmpLf[k] * ll[k];
+    for (let k = 0; k < 30; k++) bits += tmpDf[k] * dl[k];
+    bits += 160 + 8 * distinct; // header estimate
+    return bits;
+  }
+  const MAXSPAN = 16; // at most 16 units (~512 KiB) per block
+  const dp = new Float64Array(U + 1).fill(Infinity);
+  const ch = new Int32Array(U + 1);
+  dp[0] = 0;
+  for (let j = 1; j <= U; j++) {
+    for (let i = Math.max(0, j - MAXSPAN); i < j; i++) {
+      const c = dp[i] + blockCost(i, j);
+      if (c < dp[j]) { dp[j] = c; ch[j] = i; }
+    }
+  }
+  const bounds = [];
+  let j = U;
+  while (j > 0) { bounds.push(j); j = ch[j]; }
+  bounds.reverse();
+  const blocks = [];
+  let prev = 0;
+  for (const b of bounds) { blocks.push([units[prev][0], units[b - 1][1]]); prev = b; }
+  return blocks;
+}
+
 function deflateZ(data) {
-  const blockSize = 262144;
-  const maxChain = 512;
+  const maxChain = 1024;
   const n = data.length;
   const fm = findMatches(data, maxChain);
   const g = greedyTokens(data, fm);
-  const blocks = [];
-  let bs = 0;
-  for (let t = 0; t < g.ntok; t++) {
-    if (g.starts[t + 1] - g.starts[bs] > blockSize && t > bs) { blocks.push([bs, t]); bs = t; }
-  }
-  blocks.push([bs, g.ntok]);
+  const blocks = splitBlocks(g);
   const w = new BitWriter(n + 65536);
   w.writeBits(0x78, 8); w.writeBits(0x9C, 8);
   for (let bi = 0; bi < blocks.length; bi++) {
